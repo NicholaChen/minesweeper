@@ -1,4 +1,4 @@
-const VERSION = "1.12.5";
+const VERSION = "2.0.0";
 document.getElementById("logoVersion").innerText = "v" + VERSION;
 document.getElementById("versionFooter").innerText = "v" + VERSION;
 
@@ -10,21 +10,34 @@ fetch("https://api.github.com/repos/nicholachen/minesweeper/releases/tags/"+"v"+
     document.getElementById("versionFooter").href = json.html_url;
 });
 
+// "daily" in localStorage holds the local date of the last daily map solved.
 var lastDaily = localStorage.getItem("daily");
 var dailyTries = isNaN(Number(localStorage.getItem("dailyTries"))) || Number(localStorage.getItem("dailyTries")) < 0 ? 0 : Number(localStorage.getItem("dailyTries"));
 
 var todayPlayed = false;
+var dailyKey = null; // date of the daily map being played
 
-var dailyCodes;
-fetch("./daily.json").then((response) => response.json()).then((json) => {
-    dailyCodes = json;
-});
+// The page's own address, wherever it is hosted (share links, clearing ?m= / ?t=).
+function pageURL() {
+    return document.location.origin + document.location.pathname;
+}
 
 
 const canvas = document.getElementById("canvas");
 const ctx = canvas.getContext("2d");
 
-const margin = 0.03; // percentage of each grid square
+const margin = 0.045; // percentage of each grid square
+
+const TILE_FONT = "Recursive, ui-monospace, monospace";
+
+function tilePath(x, y, w, h, r) {
+    ctx.beginPath();
+    if (ctx.roundRect && r > 0) {
+        ctx.roundRect(x, y, w, h, r);
+    } else {
+        ctx.rect(x, y, w, h);
+    }
+}
 
 const canvasMargin = 16; // pixels
 var scale = 1;
@@ -177,7 +190,7 @@ const params = new URLSearchParams(document.location.search);
 function readTheme() {
     if (params.get("t")) {
         try {
-            let t = JSON.parse(atob(params.get("t")));
+            let t = JSON.parse(atob(params.get("t").replace(/ /g, "+")));
             if (t != null) {
                 theme = t;
                 
@@ -391,10 +404,8 @@ function refreshMap(playCustomAgain=false) {
     }
 
     if (daily) {
-        document.getElementById("clickAnywhereText").innerText = "Click the green square to begin";
         document.getElementById("dailyTop").style.display = "block";
     } else {
-        document.getElementById("clickAnywhereText").innerText = "Click any square to begin";
         document.getElementById("dailyTop").style.display = "none";
     }
 
@@ -490,6 +501,8 @@ function refreshMap(playCustomAgain=false) {
                     }
                 }
             }
+            // Shared and hand-made maps get a safe start square, like the daily map.
+            if (!hasStartSquare()) markStartSquare(map);
         }
     } else {
         if (map.length == 0) {
@@ -516,9 +529,116 @@ function refreshMap(playCustomAgain=false) {
         }
     }
 
+    const greenStart = (!mapCreator || mapRead) && hasStartSquare();
+    document.getElementById("clickAnywhereText").innerText = greenStart ? "Click the green square to begin" : "Click any square to begin";
+    document.getElementById("clickAnywhere").classList.remove("nudge");
+    setStartHint();
+    updateMapBanners();
+    if (typeof syncHeaderState == "function") syncHeaderState();
+
     update();
 
     draw(true);
+}
+
+function hasStartSquare() {
+    return map.some((row) => row.some((s) => s.first));
+}
+
+// Picks a square that is certainly safe and opens as much as possible: a 0 in
+// the largest open area (nearest the centre), otherwise the lowest number.
+function markStartSquare(m) {
+    const H = m.length, W = m[0].length;
+    const cx = (W - 1) / 2, cy = (H - 1) / 2;
+    const dist = (x, y) => Math.abs(x - cx) + Math.abs(y - cy);
+    const seen = new Uint8Array(W * H);
+    let best = null, bestSize = -1, bestDist = Infinity;
+
+    for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+            delete m[y][x].first;
+            if (m[y][x].value != 0 || seen[y * W + x]) continue;
+            // Flood this area of zeros.
+            const area = [[x, y]];
+            seen[y * W + x] = 1;
+            for (let q = 0; q < area.length; q++) {
+                const [ax, ay] = area[q];
+                for (let dy = -1; dy <= 1; dy++) {
+                    for (let dx = -1; dx <= 1; dx++) {
+                        const nx = ax + dx, ny = ay + dy;
+                        if (nx < 0 || nx >= W || ny < 0 || ny >= H || seen[ny * W + nx] || m[ny][nx].value != 0) continue;
+                        seen[ny * W + nx] = 1;
+                        area.push([nx, ny]);
+                    }
+                }
+            }
+            let pick = area[0];
+            for (const c of area) if (dist(c[0], c[1]) < dist(pick[0], pick[1])) pick = c;
+            if (area.length > bestSize || (area.length == bestSize && dist(pick[0], pick[1]) < bestDist)) {
+                best = pick;
+                bestSize = area.length;
+                bestDist = dist(pick[0], pick[1]);
+            }
+        }
+    }
+
+    if (!best) {
+        let bestValue = Infinity;
+        for (let y = 0; y < H; y++) {
+            for (let x = 0; x < W; x++) {
+                const v = m[y][x].value;
+                if (v < 0) continue;
+                if (v < bestValue || (v == bestValue && dist(x, y) < bestDist)) {
+                    best = [x, y];
+                    bestValue = v;
+                    bestDist = dist(x, y);
+                }
+            }
+        }
+    }
+
+    if (best) m[best[1]][best[0]].first = true;
+}
+
+function setStartHint() {
+    const touchOnly = window.matchMedia("(any-hover: none)").matches;
+    const flagHow = touchOnly ? "Touch and hold a square to flag it as a mine." : "Right-click a square to flag it as a mine.";
+    let hint = flagHow;
+    if (daily) {
+        hint = "Everyone gets this map today. It can be solved without guessing.";
+    } else if ((!mapCreator || mapRead) && hasStartSquare()) {
+        hint = "The green square is always safe. " + flagHow;
+    }
+    document.getElementById("startHint").innerText = hint;
+}
+
+function plural(n, word) {
+    return n + " " + word + (n == 1 ? "" : "s");
+}
+
+// Text in the banners under the header for daily, custom and map creator modes.
+function updateMapBanners() {
+    if (daily && dailyKey) {
+        document.getElementById("dailyInfo").innerText = "Daily map for " + formatDailyDate(dailyKey);
+        let status;
+        if (todayPlayed) status = "Solved. Replays don't count towards stats.";
+        else if (dailyTries > 0) status = "Not solved yet, " + (dailyTries == 1 ? "1 try" : dailyTries + " tries") + " so far.";
+        else status = "First try counts towards your stats.";
+        document.getElementById("dailyStatus").innerText = status;
+    }
+    document.getElementById("customMapInfo").innerText =
+        (mapRead ? "Shared map: " : "Your map: ") + size_x + " × " + size_y + ", " + plural(numMines, "mine");
+    // Only maps made here can be taken back into the map creator.
+    document.getElementById("editCustomMap").style.display = mapRead ? "none" : "inline-block";
+}
+
+// Clicking anywhere but the green square before the game starts.
+function nudgeStart() {
+    const box = document.getElementById("clickAnywhere");
+    document.getElementById("clickAnywhereText").innerText = "Start on the green square";
+    box.classList.remove("nudge");
+    void box.offsetWidth; // restart the animation
+    box.classList.add("nudge");
 }
 
 if (!mapCustomMade && !mapRead) {
@@ -658,7 +778,7 @@ function threeBV() {
     for (let i = 0; i < size_y; i++) {
         m[i] = [];
         for (let j = 0; j < size_x; j++) {
-            m[i][j] = Object.assign({}, map[i][j]);
+            m[i][j] = Object.assign({}, map[i][j], {opened: false});
         }
     }
     
@@ -755,9 +875,18 @@ function exposeTile(m,x,y) {
                 document.getElementById("playAgainButton").innerText = "Exit daily map";
                 document.getElementById("playCustomAgainButton").style.display = "inline";
 
+                // The first try of an unsolved daily map counts like any other game.
+                if (!todayPlayed && dailyTries == 0 && analysis == "Off" && !showMines) {
+                    currentWinStreak = 0;
+                    hours += elapsedTime - pausedTime;
+                    gamesPlayed += 1;
+                    updateStatsAllGames();
+                }
+
                 dailyTries += 1;
 
                 localStorage.setItem("dailyTries", dailyTries);
+                updateMapBanners();
             }
         
             if (!mapRead) {
@@ -837,7 +966,7 @@ function exposeTile(m,x,y) {
                 intermediateGamesPlayed += 1;
 
                 updateStatsIntermediate();
-            } else if (difficulty == "Advanced") {
+            } else if (difficulty == "Expert") {
                 expertAverageTime = (expertAverageTime * expertWins + (elapsedTime - pausedTime)) / (expertWins + 1);
 
                 expertWins += 1;
@@ -864,30 +993,38 @@ function exposeTile(m,x,y) {
 
 
         if (daily) {
-            document.getElementById("notCounted").style.display = "none";
-
-            hours += elapsedTime - pausedTime;
-            wins += 1;
-            currentWinStreak += 1;
-            gamesPlayed += 1;
-            
-            updateStatsAllGames();
-
             document.getElementById("playAgainButton").innerText = "Exit daily map";
             document.getElementById("playCustomAgainButton").style.display = "inline";
-            
-            if (!todayPlayed) {
-                localStorage.setItem("daily", new Date().toISOString().split('T')[0]);
+
+            const assisted = analysis != "Off" || showMines || infiniteLives;
+
+            if (!todayPlayed && !assisted) {
+                // The first try counts towards all-games stats; any winning try
+                // counts for the daily map and its streak.
+                if (dailyTries == 0) {
+                    hours += elapsedTime - pausedTime;
+                    wins += 1;
+                    currentWinStreak += 1;
+                    gamesPlayed += 1;
+                    updateStatsAllGames();
+                }
+
+                localStorage.setItem("daily", dailyKey);
+                lastDaily = dailyKey;
                 dailyWins += 1;
                 dailyCurrentWinStreak += 1;
 
                 todayPlayed = true;
 
                 updateStatsDaily();
+                document.getElementById("notCounted").style.display = "none";
             } else {
-                document.getElementById("notCounted").innerText = "Daily map already played";
+                document.getElementById("notCounted").innerText = todayPlayed
+                    ? "Today's map is already solved, so this replay isn't counted."
+                    : "Assists were on (analysis, show all mines or infinite lives), so this win isn't counted.";
                 document.getElementById("notCounted").style.display = "block";
             }
+            updateMapBanners();
             document.getElementById("winStreak").style.display = "block";
             document.getElementById("winStreak").innerText = "Daily map win streak: " + dailyCurrentWinStreak;
         }
@@ -925,7 +1062,7 @@ function _exposeTile(m,x,y) {
     }
     if (m[y][x].value == 0) {
         let n = [y*size_x + x];
-        let done = [y*size_x + x];
+        let done = new Set([y*size_x + x]);
 
         while (true) {
             let n_ = [];
@@ -935,9 +1072,9 @@ function _exposeTile(m,x,y) {
                 if (m[idToTile(n[a]).y][idToTile(n[a]).x].value == 0) {
                     for (let i=-1;i<=1;i++) {
                         for (let j=-1;j<=1;j++) {
-                            if (idToTile(n[a]).x+i>=0 && idToTile(n[a]).x+i<size_x && idToTile(n[a]).y+j>=0 && idToTile(n[a]).y+j<size_y && !done.includes((idToTile(n[a]).y+j)*size_x + idToTile(n[a]).x+i)) {
+                            if (idToTile(n[a]).x+i>=0 && idToTile(n[a]).x+i<size_x && idToTile(n[a]).y+j>=0 && idToTile(n[a]).y+j<size_y && !done.has((idToTile(n[a]).y+j)*size_x + idToTile(n[a]).x+i)) {
                                 n_.push((idToTile(n[a]).y+j)*size_x + idToTile(n[a]).x+i);
-                                done.push((idToTile(n[a]).y+j)*size_x + idToTile(n[a]).x+i);
+                                done.add((idToTile(n[a]).y+j)*size_x + idToTile(n[a]).x+i);
                             }
                         }
                     }
@@ -968,17 +1105,40 @@ function draw(clear=false) {
     for (let x=0;x<map[0].length;x++) {
         for (let y=0;y<map.length;y++) {
             if (!paused) {
-                if (!map[y][x].opened || (mapCreator && !mapRead)) {
+                // Tiles are keycaps: unopened squares stand up on a darker lip,
+                // opened squares sit flat. Shading is overlaid so any theme works.
+                // The classic theme keeps its square bevels below.
+                const classic = theme.key == "classic";
+                const raised = !map[y][x].opened || (mapCreator && !mapRead);
+                const tx = startx+x*squareSize + squareSize*margin;
+                const ty = starty+y*squareSize + squareSize*margin;
+                const ts = squareSize - squareSize*margin*2;
+                const radius = classic ? 0 : ts * 0.16;
+                const lip = (raised && !classic) ? ts * 0.09 : 0;
+                const cy = starty+y*squareSize + squareSize/2 - lip/2; // centre of the tile face
+
+                if (lip > 0) {
                     ctx.fillStyle = theme.unopened;
+                    tilePath(tx, ty, ts, ts, radius);
+                    ctx.fill();
+                    ctx.fillStyle = "rgba(0,0,0,0.32)";
+                    ctx.fill();
+
+                    ctx.fillStyle = theme.unopened;
+                    tilePath(tx, ty, ts, ts - lip, radius);
+                    ctx.fill();
+                    ctx.fillStyle = "rgba(255,255,255,0.05)";
+                    ctx.fill();
                 } else {
-                    ctx.fillStyle = theme.opened;
+                    // Clear the corners first so a tile that was raised doesn't leave its lip behind.
+                    if (!classic) ctx.clearRect(tx, ty, ts, ts);
+                    ctx.fillStyle = raised ? theme.unopened : theme.opened;
+                    tilePath(tx, ty, ts, ts, radius);
+                    ctx.fill();
                 }
 
-                
-                ctx.fillRect(startx+x*squareSize + squareSize*margin,starty+y*squareSize + squareSize*margin,squareSize - squareSize*margin*2,squareSize - squareSize*margin*2);
-                
                 if (!map[y][x].opened) {
-                    if (theme.key == "classic") {
+                    if (classic) {
                         ctx.fillStyle = "#FFFFFF";
                         ctx.beginPath();
                         ctx.moveTo(startx+x*squareSize,starty+y*squareSize);
@@ -1020,12 +1180,15 @@ function draw(clear=false) {
                     }
                 }
                 
-                if (u) ctx.fillRect(startx+x*squareSize + squareSize*margin,starty+y*squareSize + squareSize*margin,squareSize - squareSize*margin*2,squareSize - squareSize*margin*2);
-                
+                if (u) {
+                    tilePath(tx, ty, ts, ts - lip, radius);
+                    ctx.fill();
+                }
+
 
                 if (map[y][x].opened || (mapCreator && !mapRead)) {
                     if (map[y][x].value > 0) {
-                        ctx.font = "bold "+ (squareSize / 1.4).toString() + "px monospace, monospace";
+                        ctx.font = "800 "+ (squareSize / 1.6).toString() + "px " + TILE_FONT;
 
                         if (map[y][x].value == 1) {
                             ctx.fillStyle = theme.one_color;
@@ -1045,22 +1208,22 @@ function draw(clear=false) {
                             ctx.fillStyle = theme.eight_color;
                         }
                         
-                        ctx.fillText(map[y][x].value.toString(), startx+x*squareSize + squareSize/2, starty+y*squareSize + squareSize/2);
+                        ctx.fillText(map[y][x].value.toString(), startx+x*squareSize + squareSize/2, cy);
                     }
                 } else {
                     if (analysis != "Off" && !mapRead) {
                         if (analysisMap[y][x].probability != null) {
-                            ctx.font = (squareSize / 4.4).toString() + "px monospace, monospace";
+                            ctx.font = "600 " + (squareSize / 4.4).toString() + "px " + TILE_FONT;
                             ctx.fillStyle = theme.probability_color;
                         
-                            ctx.fillText((analysisMap[y][x].probability * 100).toFixed(1) + "%", startx+x*squareSize + squareSize/2, starty+y*squareSize + squareSize/2);
+                            ctx.fillText((analysisMap[y][x].probability * 100).toFixed(1) + "%", startx+x*squareSize + squareSize/2, cy);
                             if (analysisMap[y][x].probability == 1) {
                                 ctx.fillStyle = "rgba(200,0,0,0.9)";
                             }
                             if (analysisMap[y][x].probability == 0) {
                                 ctx.fillStyle = "rgba(0,200,0,0.7)";
                             }
-                            ctx.fillText((analysisMap[y][x].probability * 100).toFixed(1) + "%", startx+x*squareSize + squareSize/2, starty+y*squareSize + squareSize/2);
+                            ctx.fillText((analysisMap[y][x].probability * 100).toFixed(1) + "%", startx+x*squareSize + squareSize/2, cy);
 
                         }
                     }
@@ -1070,17 +1233,19 @@ function draw(clear=false) {
                     ctx.strokeStyle = theme.flag_stem;
                     ctx.fillStyle = theme.flag;
                     ctx.lineWidth = squareSize / 15;
+                    ctx.lineCap = "round";
+                    ctx.lineJoin = "round";
 
                     ctx.beginPath();
-                    ctx.moveTo(startx+x*squareSize + 0.3*squareSize, starty+y*squareSize + 0.8*squareSize);
-                    ctx.lineTo(startx+x*squareSize + 0.3*squareSize, starty+y*squareSize + 0.2*squareSize);
+                    ctx.moveTo(startx+x*squareSize + 0.3*squareSize, starty+y*squareSize - lip/2 + 0.8*squareSize);
+                    ctx.lineTo(startx+x*squareSize + 0.3*squareSize, starty+y*squareSize - lip/2 + 0.2*squareSize);
                     ctx.stroke();
 
                     ctx.strokeStyle = theme.flag;
                     ctx.beginPath();
-                    ctx.moveTo(startx+x*squareSize + 0.3*squareSize, starty+y*squareSize + 0.2*squareSize);
-                    ctx.lineTo(startx+x*squareSize + 0.7*squareSize, starty+y*squareSize + 0.35*squareSize);
-                    ctx.lineTo(startx+x*squareSize + 0.3*squareSize, starty+y*squareSize + 0.5*squareSize);
+                    ctx.moveTo(startx+x*squareSize + 0.3*squareSize, starty+y*squareSize - lip/2 + 0.2*squareSize);
+                    ctx.lineTo(startx+x*squareSize + 0.7*squareSize, starty+y*squareSize - lip/2 + 0.35*squareSize);
+                    ctx.lineTo(startx+x*squareSize + 0.3*squareSize, starty+y*squareSize - lip/2 + 0.5*squareSize);
                     ctx.closePath();
                     ctx.stroke();
                     ctx.fill();
@@ -1097,16 +1262,11 @@ function overSquare(canvasX,canvasY) { // gets the square under the canvas at po
     let startx = canvas.width/2 - squareSize * size_x / 2 - cam_x;
     let starty = canvas.height/2 - squareSize * size_y / 2 - cam_y;
 
-    for (let x=0;x<size_x;x++) {
-        for (let y=0;y<size_y;y++) {
-            if (canvasX >= startx+x*squareSize && canvasX <= startx+x*squareSize + squareSize*margin + squareSize &&
-                canvasY >= starty+y*squareSize && canvasY <= starty+y*squareSize + squareSize*margin + squareSize) {
-                return {x: x, y: y}
-            }
-        }
-    }
+    let x = Math.floor((canvasX - startx) / squareSize);
+    let y = Math.floor((canvasY - starty) / squareSize);
 
-    return null
+    if (x < 0 || x >= size_x || y < 0 || y >= size_y) return null;
+    return {x: x, y: y}
 }
 
 document.getElementById("gameEnd").addEventListener("click", (e) => {
@@ -1145,7 +1305,11 @@ document.getElementById("gameEnd").addEventListener("click", (e) => {
 })
 
 document.getElementById("playAgainButton").addEventListener("click", (e) => {
-    history.replaceState(null, 'Minesweeper', document.location.origin + '/minesweeper/');
+    if (daily) {
+        exitDaily();
+        return;
+    }
+    history.replaceState(null, 'Minesweeper', pageURL());
     if (mapCustomMade | mapRead) {
         numMines = oldNumMines;
         size_x = oldSizeX;
@@ -1181,7 +1345,7 @@ document.getElementById("playAgainButton").addEventListener("click", (e) => {
 });
 
 document.getElementById("exitCustomMap").addEventListener("click", (e) => {
-    history.replaceState(null, 'Minesweeper', document.location.origin + '/minesweeper/');
+    history.replaceState(null, 'Minesweeper', pageURL());
     
     if (mapCustomMade | mapRead) {
         numMines = oldNumMines;
@@ -1293,6 +1457,10 @@ var double = false
 
 function open(square) {
     if ((mapCustomMade || mapRead) && first && square) {
+        if (!map[square.y][square.x].first && hasStartSquare()) {
+            nudgeStart();
+            return;
+        }
         inGame = true;
 
         document.getElementById("clickAnywhere").style.display = "none";
@@ -1876,7 +2044,7 @@ function unpause() {
         canvas.style.display = "block";
         document.getElementById("pausedScreen").style.display = "none";
 
-        if ((!mapCreator && !mapRead) && startTime != null) {
+        if ((!mapCreator || mapRead) && startTime != null) {
             let elapsedTime = Date.now() - startTime;
             document.getElementById("timer").innerText = timeToText((elapsedTime - pausedTime) / 1000);
         }
@@ -1897,7 +2065,7 @@ function pause() {
         canvas.style.display = "none"
         document.getElementById("pausedScreen").style.display = "flex";
 
-        if (!mapCreator && !mapRead) {
+        if ((!mapCreator || mapRead) && startTime != null) {
             let elapsedTime = Date.now() - startTime;
             document.getElementById("timer").innerText = timeToText((elapsedTime - pausedTime) / 1000);
         }
@@ -2065,6 +2233,8 @@ if (sessionStorage.getItem("pointer") == "true") {
 
 document.addEventListener('keydown', function(e) {
     if (document.getElementById("keybindsScreen").style.display == "flex" && shortcutID != "") return
+    // Typing in a field (e.g. "A" in a colour hex) must not trigger game shortcuts.
+    if (e.target && e.target.matches && e.target.matches("input, select, textarea")) return;
     let heldKeys = [];
     if (e.ctrlKey) {
         heldKeys.push("CONTROL");
@@ -2241,7 +2411,7 @@ document.getElementById("shareMap").addEventListener("click", (e) => {
 
     let b64 = btoa(data);
 
-    navigator.clipboard.writeText("nicholachen.github.io/minesweeper?m=" + b64);
+    navigator.clipboard.writeText(pageURL() + "?m=" + encodeURIComponent(b64));
     document.getElementById("topText").innerText = "Share link copied.";
     document.getElementById("topText").style.display = "initial";
     if (topTextInterval != null) clearTimeout(topTextInterval);
@@ -2253,12 +2423,13 @@ document.getElementById("shareMap").addEventListener("click", (e) => {
 
 function getMap(s) {
     try {
-        let data = atob(s).split(";");
+        let data = atob(s.replace(/ /g, "+")).split(";");
         let x =  parseInt(data[0].split(",")[0], 36);
         let y = parseInt(data[0].split(",")[1], 36);
+        if (!(x >= 5 && x < 100 && y >= 5 && y < 100)) return null;
         let mines = data[1].split(",").filter(i => i != "").map(i => _idToTile(parseInt(i, 36),x));
 
-        mines = mines.filter(i => i.x >= 0 || i.x < x || i.y >= 0 || i.y < y);
+        mines = mines.filter(i => i.x >= 0 && i.x < x && i.y >= 0 && i.y < y);
 
         let m = [];
         for (let i = 0; i < y; i++) {
@@ -2299,170 +2470,106 @@ document.getElementById("resetMap").addEventListener("click", (e) => {
 });
 
 
-function getMapDaily(s) {
-    try {
-        let data = atob(s).split(";");
-        let x =  parseInt(data[0].split(",")[0], 36);
-        let y = parseInt(data[0].split(",")[1], 36);
-        let mines = data[1].split(",").filter(i => i != "").map(i => _idToTile(parseInt(i, 36),30));
-
-        mines = mines.filter(i => i.x >= 0 || i.x < 30 || i.y >= 0 || i.y < 16);
-
-        let m = [];
-        for (let i = 0; i < 16; i++) {
-            m[i] = [];
-            for (let j = 0; j < 30; j++) {
-                m[i][j] = {value: NaN, opened: false, flagged: false};
-            }
-        }
-        
-        m[y][x].first = true;
-
-        for (let i = 0; i < mines.length; i++) {
-            m[mines[i].y][mines[i].x].value = -1;
-        }
-        for (let i = 0; i < 16; i++) {
-            for (let j = 0; j < 30; j++) {
-                if (m[i][j].value != -1) m[i][j].value = adjacentMines(m,j,i);
-            }
-        }
-
-        return {m:m, x:x, y:y, n:mines.length};
-
-    } catch {
-        return null;
-    }
-}
-
-
-document.getElementById("dailyIcon").addEventListener("click", (e) => {
-    let d = new Date().toISOString().split('T')[0];
-
-    console.log("LOADING " + d + ": " + dailyCodes[d]);
-
+// Daily map: built from today's date by daily.js, so there is no list to maintain.
+function startDaily() {
+    const key = localDateKey();
     lastDaily = localStorage.getItem("daily");
-    
-    let todayPlayed = lastDaily == d;
+    todayPlayed = lastDaily == key;
 
-    if (!todayPlayed) {
+    // Tries are per day.
+    if (localStorage.getItem("dailyTriesDate") != key) {
         dailyTries = 0;
         localStorage.setItem("dailyTries", dailyTries);
+        localStorage.setItem("dailyTriesDate", key);
     }
 
-    let last = new Date();
-    last.setDate(last.getDate() - 1);
-
-    if (localStorage.getItem("daily") != last.toISOString().split('T')[0]) {
+    // The streak survives only if the last solved daily map was today's or yesterday's.
+    let yesterday = new Date();
+    yesterday.setDate(yesterday.getDate() - 1);
+    if (lastDaily != key && lastDaily != localDateKey(yesterday)) {
         dailyCurrentWinStreak = 0;
         localStorage.setItem("dailyCurrentWinStreak", dailyCurrentWinStreak);
-    } else {
-        dailyCurrentWinStreak = isNaN(Number(localStorage.getItem("dailyCurrentWinStreak"))) || Number(localStorage.getItem("dailyCurrentWinStreak")) < 0 ? 0 : Number(localStorage.getItem("dailyCurrentWinStreak"));
     }
-    console.log("LAST: " + last.toISOString().split('T')[0]);
-    console.log("lastDaily", lastDaily)
-    console.log(dailyCurrentWinStreak);
 
-    console.log(todayPlayed);
+    clearInterval(interval);
 
-    let dailycode = dailyCodes[d];
+    oldSizeX = size_x;
+    oldSizeY = size_y;
+    oldNumMines = numMines;
+    oldDifficulty = difficulty;
 
-    if (dailycode != null && !daily) {
-        clearInterval(interval);
+    document.getElementById("mapCreatorTop").style.display = "none";
 
-        oldSizeX = size_x;
-        oldSizeY = size_y;
-        oldNumMines = numMines;
-        oldDifficulty = difficulty;
+    const d = getDailyMap(key);
 
+    size_x = DAILY_WIDTH;
+    size_y = DAILY_HEIGHT;
+    difficulty = "Expert";
+    numMines = d.mines.length;
 
-        document.getElementById("mapCreatorTop").style.display = "none";
+    daily = true;
+    dailyKey = key;
+    map = dailyBoardFromMines(d.mines, d.first);
 
-        let m = getMapDaily(dailycode);
+    mapRead = true;
+    mapCustomMade = true;
+    inGame = false;
 
-        size_x = 30;
-        size_y = 16;
+    map3BV = threeBV();
 
-        difficulty = "Expert";
+    refreshMap(true);
+}
 
-        numMines = m.n;
-
-        daily = true;
-        map = m.m;
-
-        mapRead = true;
-        mapCustomMade = true;
-
-
-        map3BV = threeBV();
-
-
-
-        refreshMap(true);
-    } else if (daily) {
-
-        numMines = oldNumMines;
-        size_x = oldSizeX;
-        size_y = oldSizeY;
-        difficulty = oldDifficulty;
-
-
-        daily = false;
-
-        for (let i = 0; i < size_y; i++) {
-            for (let j = 0; j < size_x; j++) {
-                if (isNaN(map[i][j].value)) map[i][j].value = 0;
-                if (map[i][j].flagged) map[i][j].flagged = false;
-                if (map[i][j].opened) map[i][j].opened = false;
-            }
-        }
-
-        if (mapCreator) {
-            document.getElementById("mapCreatorTop").style.display = "block";
-        }
-        inGame = false;
-        mapCustomMade = true;
-
-        mapRead = false;
-
-        clearInterval(interval);
-        refreshMap();
-        
-    
-        document.getElementById("gameEnd").style.display = "none";
-    }
-});
-
-
-document.getElementById("exitDailyMap").addEventListener("click", (e) => {
+function exitDaily() {
     numMines = oldNumMines;
     size_x = oldSizeX;
     size_y = oldSizeY;
     difficulty = oldDifficulty;
 
-
     daily = false;
-
-    for (let i = 0; i < size_y; i++) {
-        for (let j = 0; j < size_x; j++) {
-            if (isNaN(map[i][j].value)) map[i][j].value = 0;
-            if (map[i][j].flagged) map[i][j].flagged = false;
-            if (map[i][j].opened) map[i][j].opened = false;
-        }
-    }
+    dailyKey = null;
 
     if (mapCreator) {
         document.getElementById("mapCreatorTop").style.display = "block";
     }
     inGame = false;
-    mapCustomMade = true;
-
+    mapCustomMade = mapCreator;
     mapRead = false;
 
     clearInterval(interval);
+    map = [];
     refreshMap();
-    
 
     document.getElementById("gameEnd").style.display = "none";
+}
+
+document.getElementById("dailyIcon").addEventListener("click", (e) => {
+    if (daily) exitDaily();
+    else startDaily();
+});
+
+document.getElementById("exitDailyMap").addEventListener("click", exitDaily);
+
+// Middle-click chords (the README has always promised it).
+function middleChord(e, phase) {
+    if (e.button != 1 || panning || !chording || (mapCreator && !mapRead)) return;
+    if ((phase == "down") != onMouseDown) return;
+    let canvasX = e.clientX * window.devicePixelRatio;
+    let canvasY = (e.clientY - document.getElementById("top").clientHeight) * window.devicePixelRatio;
+    let square = overSquare(canvasX, canvasY);
+    if (!square) return;
+    let c = chord(square);
+    if (c) clicks.chord += 1;
+    else if (c == false) clicks.w_chord += 1;
+}
+canvas.addEventListener("mousedown", (e) => {
+    if (e.button == 1) {
+        e.preventDefault(); // no auto-scroll
+        middleChord(e, "down");
+    }
+});
+canvas.addEventListener("mouseup", (e) => {
+    if (e.button == 1) middleChord(e, "up");
 });
 
 // for (let i=0;i<10000;i++) {
@@ -2512,3 +2619,10 @@ document.getElementById("exitDailyMap").addEventListener("click", (e) => {
  X Daily puzzle
  - Login/account system
 */
+// The board is drawn on a canvas, which won't pick up the web font until it has
+// loaded; redraw once it has so tile numbers switch from the fallback face.
+if (document.fonts) {
+    document.fonts.load("800 32px Recursive").then(() => {
+        if (typeof map !== "undefined" && map && map.length) draw(true);
+    }).catch(() => {});
+}
