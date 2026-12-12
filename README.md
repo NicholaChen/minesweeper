@@ -1,7 +1,7 @@
 # Welcome!
-Welcome to this minesweeper game. Customize the game to your preferences in the settings page. Remember to save settings by pressing the icon on the right on text input settings. Future releases will add more customizable options. Not all maps are solvable and sometimes **you must guess**.
+Welcome to this minesweeper game. Customize the game to your preferences in the settings page. Typed settings save when you press Enter or move to another field. Future releases will add more customizable options. Not all maps are solvable and sometimes **you must guess**.
 
-![minesweeper screenshot](images/1.jpg)
+![Minesweeper v2.0: an Intermediate game in progress](images/screenshot.png)
 
 ## How to play?
 Press anywhere to begin. Numbers indicate the number of mines adjacent (including corners) to the square.  Empty squares indicate no mines adjacent to it. Left click/tap to open squares. Right click/hold tap to flag squares that you believe have mines. Open a square with a mine and game over! Flag all squares with mines to win!

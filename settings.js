@@ -678,7 +678,7 @@ for (const [key, value] of Object.entries(themeColors)) {
 document.getElementById("shareTheme").addEventListener("click", (e) => {
     let h = btoa(JSON.stringify(theme));
 
-    navigator.clipboard.writeText("nicholachen.github.io/minesweeper?t=" + h);
+    navigator.clipboard.writeText(pageURL() + "?t=" + encodeURIComponent(h));
 
     document.getElementById("invalidAppearance").innerText = "Share link copied.";
     document.getElementById("invalidAppearance").style.display = "block";
@@ -810,6 +810,10 @@ document.getElementById("mapCreatorOn").addEventListener("click", (e) => {
     document.getElementById("mapCreatorOn").classList.remove("unselected");
     document.getElementById("mapCreatorOff").classList.add("unselected");
 
+    // A map that was made here and is being played goes back into the editor
+    // with its mines; otherwise the editor starts from an empty board.
+    const keepMines = mapCustomMade && !mapRead && !daily;
+
     mapCreator = true;
 
     if (!mapRead) { 
@@ -818,6 +822,7 @@ document.getElementById("mapCreatorOn").addEventListener("click", (e) => {
                 if (isNaN(map[i][j].value)) map[i][j].value = 0;
                 if (map[i][j].flagged) map[i][j].flagged = false;
                 if (map[i][j].opened) map[i][j].opened = false;
+                delete map[i][j].first;
             }
         }
 
@@ -829,7 +834,7 @@ document.getElementById("mapCreatorOn").addEventListener("click", (e) => {
         mapCustomMade = true;
 
         clearInterval(interval);
-        refreshMap();
+        refreshMap(keepMines);
     }
     
     localStorage.setItem("mapCreator", mapCreator);
@@ -1150,15 +1155,101 @@ document.getElementById("saveImportedSettings").addEventListener("click", (e) =>
         }
     }
 
-    history.replaceState(null, 'Minesweeper', document.location.origin + '/minesweeper/');
+    history.replaceState(null, 'Minesweeper', pageURL());
 
     document.getElementById("saveImportedSettings").style.display = "none";
     document.getElementById("cancelImportedSettings").style.display = "none";
 });
 
 document.getElementById("cancelImportedSettings").addEventListener("click", (e) => {
-    history.replaceState(null, 'Minesweeper', document.location.origin + '/minesweeper/');
+    history.replaceState(null, 'Minesweeper', pageURL());
 
     document.getElementById("saveImportedSettings").style.display = "none";
     document.getElementById("cancelImportedSettings").style.display = "none";
+});
+
+/* ---------- Interface helpers ---------- */
+
+// Typed settings save on Enter or when leaving the field, the way most apps
+// behave, instead of only through the separate save button.
+document.querySelectorAll("#settings .settingsDiv").forEach((row) => {
+    const save = row.querySelector(".saveSettings");
+    if (!save) return;
+
+    row.querySelectorAll('input[type="text"]').forEach((input) => {
+        input.addEventListener("keydown", (e) => {
+            if (e.key == "Enter") {
+                e.preventDefault();
+                input.blur(); // fires "change", which saves
+            }
+        });
+        input.addEventListener("change", () => save.click());
+    });
+
+    // A custom theme colour picked in the colour picker is kept, not just previewed.
+    row.querySelectorAll('input[type="color"]').forEach((input) => {
+        input.addEventListener("change", () => save.click());
+    });
+});
+
+// "Back to game" on the stats and settings pages closes them the same way
+// their header button does.
+document.querySelectorAll(".backButton").forEach((b) => {
+    b.addEventListener("click", () => document.getElementById(b.dataset.closes).click());
+});
+
+// Header buttons show which page or mode is on, whichever way it was opened.
+function syncHeaderState() {
+    const on = (id, active) => {
+        const el = document.getElementById(id);
+        el.classList.toggle("active", active);
+        el.setAttribute("aria-pressed", active ? "true" : "false");
+    };
+    on("statsButton", document.getElementById("stats").style.display == "block");
+    on("settingsButton", document.getElementById("settings").style.display == "block");
+    on("moveButton", panning);
+    on("dailyIcon", daily);
+}
+const headerObserver = new MutationObserver(syncHeaderState);
+headerObserver.observe(document.getElementById("stats"), { attributes: true, attributeFilter: ["style"] });
+headerObserver.observe(document.getElementById("settings"), { attributes: true, attributeFilter: ["style"] });
+document.getElementById("moveButton").addEventListener("click", () => setTimeout(syncHeaderState));
+document.addEventListener("keyup", () => setTimeout(syncHeaderState));
+syncHeaderState();
+
+// Tooltips name each button's current keyboard shortcut.
+function shortcutLabel(s) {
+    return s.split("+").map((k) => k.length == 1 ? k : k.charAt(0) + k.slice(1).toLowerCase()).join("+");
+}
+function syncShortcutTitles() {
+    const titles = {
+        pauseButton: ["Pause or unpause", pauseShortcut],
+        restartButton: ["Restart", restartShortcut],
+        moveButton: ["Pan and zoom", panZoomShortcut],
+        statsButton: ["Stats", statsShortcut],
+        settingsButton: ["Settings", settingsShortcut],
+    };
+    for (const [id, [label, key]] of Object.entries(titles)) {
+        document.getElementById(id).title = label + " (" + shortcutLabel(key) + ")";
+    }
+}
+document.getElementById("keybindConfirm").addEventListener("click", syncShortcutTitles);
+syncShortcutTitles();
+
+// Map creator banner: play the map being made (same as turning the creator off).
+document.getElementById("playCreatedMap").addEventListener("click", () => {
+    if (numMines < 1) {
+        const t = document.getElementById("topText");
+        t.innerText = "Add at least one mine first.";
+        t.style.display = "block";
+        if (topTextInterval != null) clearTimeout(topTextInterval);
+        topTextInterval = setTimeout(() => { t.style.display = "none"; }, settingsMessageDuration);
+        return;
+    }
+    document.getElementById("mapCreatorOff").click();
+});
+
+// Custom map banner: take a map made here back into the map creator.
+document.getElementById("editCustomMap").addEventListener("click", () => {
+    document.getElementById("mapCreatorOn").click();
 });

@@ -1,622 +1,369 @@
-var analysisMap_;
+/*
+ * Mine probability analysis.
+ *
+ * analyze(map, analysisMap, simple, max) returns a fresh grid of {probability}
+ * where probability is 0 (certainly safe), 1 (certainly a mine), a value in
+ * between, or null (simple mode: not certain either way).
+ *
+ * How it works
+ * 1. Every opened number is a constraint on its unopened neighbours. Trivial
+ *    constraints (all of them mines / none of them mines) are applied until
+ *    nothing changes.
+ * 2. The remaining unknown squares next to a number are split into regions:
+ *    squares that share a constraint, directly or through other squares.
+ *    Regions are independent of each other apart from the total mine count.
+ * 3. Each region is enumerated on its own (depth-first, pruned by the
+ *    constraints). Instead of keeping every configuration, we only record
+ *      count[k]        number of valid configurations using k mines
+ *      cellCount[s][k] how many of those have a mine on square s
+ * 4. Regions are combined by convolving their count[] arrays, so the work is
+ *    roughly sum of regions rather than the product of them. A combined total
+ *    of t frontier mines leaves (minesLeft - t) mines for the U squares that
+ *    touch no number, which can happen in C(U, minesLeft - t) ways. That
+ *    binomial is the weight for t. Weights are handled in log space because
+ *    they overflow doubles on large boards.
+ */
 
 var analysisDebug = false;
-var analysisDebugVerbose = false;
 
-function analyze(map_, a, simple=false, max) {
-    if (analysisDebug) console.time('analyze');
+var _logFactorials = [0];
+function logFactorial(n) {
+    for (let i = _logFactorials.length; i <= n; i++) {
+        _logFactorials[i] = _logFactorials[i - 1] + Math.log(i);
+    }
+    return _logFactorials[n];
+}
+function logChoose(n, k) {
+    if (k < 0 || k > n) return -Infinity;
+    return logFactorial(n) - logFactorial(k) - logFactorial(n - k);
+}
 
-    analysisMap_ = [];
+function convolve(a, b) {
+    const out = new Array(a.length + b.length - 1).fill(0);
+    for (let i = 0; i < a.length; i++) {
+        if (a[i] == 0) continue;
+        for (let j = 0; j < b.length; j++) {
+            out[i + j] += a[i] * b[j];
+        }
+    }
+    return out;
+}
 
-    for (let y=0;y<map_.length;y++) {
-        analysisMap_[y] = [];
-        for (let x=0;x<map_[y].length;x++) {
-            analysisMap_[y][x] = Object.assign({}, a[y][x]);
+// Scales an array so its largest entry is 1. Probabilities are ratios, so a
+// region's counts can be rescaled freely as long as its cell counts are too.
+function normalizeScale(arr) {
+    let m = 0;
+    for (let i = 0; i < arr.length; i++) if (arr[i] > m) m = arr[i];
+    return m > 0 ? m : 1;
+}
+
+function analyze(map_, a, simple = false, max) {
+    if (analysisDebug) console.time("analyze");
+
+    const H = map_.length;
+    const W = H ? map_[0].length : 0;
+    const N = W * H;
+
+    const isOpen = new Uint8Array(N);
+    const value = new Int16Array(N);
+    for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+            isOpen[y * W + x] = map_[y][x].opened ? 1 : 0;
+            value[y * W + x] = map_[y][x].value;
         }
     }
 
+    const neighbours = (i) => {
+        const x = i % W, y = (i / W) | 0, out = [];
+        for (let dy = -1; dy <= 1; dy++) {
+            for (let dx = -1; dx <= 1; dx++) {
+                if (dx == 0 && dy == 0) continue;
+                const nx = x + dx, ny = y + dy;
+                if (nx >= 0 && nx < W && ny >= 0 && ny < H) out.push(ny * W + nx);
+            }
+        }
+        return out;
+    };
 
-    for (let x=0;x<size_x;x++) {
-        for (let y=0;y<size_y;y++) {
-            analysisMap_[y][x].border = false;
-            if (map_[y][x].opened && map_[y][x].value >= 0) {
-                analysisMap_[y][x].probability = 0;
-            } else if (map_[y][x].opened && map_[y][x].value == -1) {
-                analysisMap_[y][x].probability = 1;
+    // P[i]: 0 safe, 1 mine, null unknown.
+    const P = new Array(N).fill(null);
+    for (let i = 0; i < N; i++) {
+        if (isOpen[i]) P[i] = value[i] == -1 ? 1 : 0; // an opened mine (infinite lives) is a known mine
+    }
+
+    // Constraints from opened numbers.
+    const constraints = [];
+    for (let i = 0; i < N; i++) {
+        if (!isOpen[i] || value[i] < 0) continue;
+        let need = value[i];
+        const cells = [];
+        for (const n of neighbours(i)) {
+            if (isOpen[n]) {
+                if (value[n] == -1) need -= 1;
+            } else {
+                cells.push(n);
             }
-            if (analysisMap_[y][x].probability != 0 && analysisMap_[y][x].probability != 1) {
-                analysisMap_[y][x].probability = null;
+        }
+        if (cells.length > 0) constraints.push({ cells, need });
+    }
+
+    // 1. Trivial deductions until nothing changes.
+    let changed = true;
+    while (changed) {
+        changed = false;
+        for (const c of constraints) {
+            let mines = 0;
+            const unknown = [];
+            for (const s of c.cells) {
+                if (P[s] === 1) mines++;
+                else if (P[s] === null) unknown.push(s);
             }
-        
-            if (analysisMap_[y][x].na == null) analysisMap_[y][x].na = numAdjacent(x,y);
+            if (unknown.length == 0) continue;
+            const remaining = c.need - mines;
+            if (remaining == unknown.length) {
+                for (const s of unknown) P[s] = 1;
+                changed = true;
+            } else if (remaining == 0) {
+                for (const s of unknown) P[s] = 0;
+                changed = true;
+            }
         }
     }
 
-    
+    // Mines known before region enumeration (used by the weighting step).
+    let knownMines = 0;
+    for (let i = 0; i < N; i++) if (P[i] === 1) knownMines++;
 
-    // EASY CASES
+    // 2. Reduced constraints over still-unknown squares, grouped into regions.
+    const reduced = [];
+    for (const c of constraints) {
+        let mines = 0;
+        const unknown = [];
+        for (const s of c.cells) {
+            if (P[s] === 1) mines++;
+            else if (P[s] === null) unknown.push(s);
+        }
+        if (unknown.length > 0) reduced.push({ cells: unknown, need: c.need - mines });
+    }
 
+    const consOfCell = new Map(); // square -> indices into reduced
+    reduced.forEach((c, ci) => {
+        for (const s of c.cells) {
+            if (!consOfCell.has(s)) consOfCell.set(s, []);
+            consOfCell.get(s).push(ci);
+        }
+    });
 
-    // 100%
-    for (let x=0;x<size_x;x++) {
-        for (let y=0;y<size_y;y++) {
-            if (map_[y][x].opened && map_[y][x].value > 0) {
-                if (analysisMap_[y][x].na - adjacent0(x,y) == map_[y][x].value) {
-                    for (let i=-1;i<=1;i++) {
-                        for (let j=-1;j<=1;j++) {
-                            if (i == 0 && j == 0) continue;
-                            let newX = x+i;
-                            let newY = y+j;
-                            if (newX >= 0 && newX < size_x && newY >= 0 && newY < size_y) {
-                                if (analysisMap_[newY][newX].probability != 0) {
-                                    analysisMap_[newY][newX].probability = 1;
-                                }
-                            }
-                        }
+    const regionOf = new Map();
+    const regions = [];
+    for (const start of consOfCell.keys()) {
+        if (regionOf.has(start)) continue;
+        // Breadth-first order keeps related squares adjacent, which makes the
+        // constraint pruning below kick in early.
+        const order = [start];
+        regionOf.set(start, regions.length);
+        for (let q = 0; q < order.length; q++) {
+            for (const ci of consOfCell.get(order[q])) {
+                for (const s of reduced[ci].cells) {
+                    if (!regionOf.has(s)) {
+                        regionOf.set(s, regions.length);
+                        order.push(s);
                     }
                 }
             }
         }
+        regions.push(order);
     }
 
-    // 0%
-    for (let x=0;x<size_x;x++) {
-        for (let y=0;y<size_y;y++) {
-            if (map_[y][x].opened && map_[y][x].value > 0) {
-                if (adjacent100(x,y) == map_[y][x].value) {
-                    for (let i=-1;i<=1;i++) {
-                        for (let j=-1;j<=1;j++) {
-                            if (i == 0 && j == 0) continue;
-                            let newX = x+i;
-                            let newY = y+j;
-                            if (newX >= 0 && newX < size_x && newY >= 0 && newY < size_y) {
-                                if (analysisMap_[newY][newX].probability != 1) {
-                                    analysisMap_[newY][newX].probability = 0;
-                                }
-                            }
-                        }
-                    }
-                }
+    // 3. Enumerate each region.
+    let leavesTotal = 0;
+    let aborted = false;
+    const results = [];
+
+    for (const cells of regions) {
+        const n = cells.length;
+        const local = new Map();
+        cells.forEach((s, i) => local.set(s, i));
+
+        const consIds = new Set();
+        for (const s of cells) for (const ci of consOfCell.get(s)) consIds.add(ci);
+        const consList = [...consIds];
+        const need = consList.map((ci) => reduced[ci].need);
+        const left = consList.map((ci) => reduced[ci].cells.length);
+        const consIndex = new Map(consList.map((ci, i) => [ci, i]));
+        const cellCons = cells.map((s) => consOfCell.get(s).map((ci) => consIndex.get(ci)));
+
+        const count = new Array(n + 1).fill(0);
+        const cellCount = cells.map(() => new Array(n + 1).fill(0));
+        const mineStack = [];
+
+        const dfs = (pos) => {
+            if (aborted) return;
+            if (pos == n) {
+                const k = mineStack.length;
+                count[k] += 1;
+                for (const s of mineStack) cellCount[s][k] += 1;
+                leavesTotal++;
+                if (max != null && leavesTotal > max) aborted = true;
+                return;
             }
-        }
-    }
+            const cs = cellCons[pos];
 
-
-    let unknownSquares = 0;
-
-    for (let x=0;x<size_x;x++) {
-        for (let y=0;y<size_y;y++) {
-            if (!map_[y][x].opened) {
-                let found = false;
-                for (let i=-1;i<=1;i++) {
-                    for (let j=-1;j<=1;j++) {
-                        if (i == 0 && j == 0) continue;
-                        let newX = x+i;
-                        let newY = y+j;
-                        if (newX >= 0 && newX < size_x && newY >= 0 && newY < size_y) {
-                            if (map_[newY][newX].opened && map_[newY][newX].value > 0) {
-                                analysisMap_[y][x].border = true;
-
-                                found = true;
-                            }
-                        }
-                    }
-                }
-                if (!found) {
-                    unknownSquares += 1;
-                }
+            // Square pos is safe.
+            let ok = true;
+            for (const c of cs) {
+                left[c]--;
+                if (need[c] > left[c]) ok = false;
             }
-        }
-    }
+            if (ok) dfs(pos + 1);
+            for (const c of cs) left[c]++;
 
-    let numMinesAccounted = analysisMap_.flat().filter(s => s.probability == 1).length;
-
-
-    let numMinesNotAccounted = numMines - numMinesAccounted;
-
-    let r = regions(map_);
-
-    if (max != null) {
-        if (r.reduce((acc, cur) => acc + Math.pow(2, cur.length), 0) > max) {
+            // Square pos is a mine.
+            ok = true;
+            for (const c of cs) {
+                left[c]--;
+                need[c]--;
+                if (need[c] < 0) ok = false;
+            }
+            if (ok) {
+                mineStack.push(pos);
+                dfs(pos + 1);
+                mineStack.pop();
+            }
+            for (const c of cs) {
+                left[c]++;
+                need[c]++;
+            }
+        };
+        dfs(0);
+        if (aborted) {
+            if (analysisDebug) console.timeEnd("analyze");
             return null;
         }
+
+        let total = 0;
+        for (const v of count) total += v;
+        const cellTotal = cellCount.map((cc) => cc.reduce((acc, v) => acc + v, 0));
+
+        results.push({ cells, count, cellCount, total, cellTotal });
     }
 
-    let ALL_BORDERS = [];
-    let ALL_CONFIGS = [];
-    
-    
-    for (let n=0;n<r.length;n++) {
-        if (analysisDebugVerbose && analysisDebug) console.time(n)
-
-        let border = [];
-        let border_knowns = new Map();
-        for (let q=0;q<r[n].length;q++) {
-            let y = r[n][q].y;
-            let x = r[n][q].x;
-
-            if (analysisMap_[y][x].probability != 0 && analysisMap_[y][x].probability != 1) {
-                for (let i=-1;i<=1;i++) {
-                    for (let j=-1;j<=1;j++) {
-                        if (i == 0 && j == 0) continue;
-                        let newX = x+i;
-                        let newY = y+j;
-                        if (newX >= 0 && newX < size_x && newY >= 0 && newY < size_y) {
-                            if (map_[newY][newX].opened && map_[newY][newX].value > 0 ) {
-                                if (!border_knowns.has(newY * size_x + newX)) border_knowns.set(newY * size_x + newX, {
-                                    z: adjacent0(newX,newY),
-                                    h: adjacent100(newX,newY),
-                                    a:[{x:x,y:y}]
-                                });
-                                else border_knowns.get(newY * size_x + newX).a.push({x:x,y:y});
-
-                                let n = findCoord(border, x, y);
-                                if (n == -1) border.push({
-                                    x:x,
-                                    y:y,
-                                    a:[{x:newX,y:newY}]
-                                });
-                                else border[n].a.push({x:newX,y:newY});
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let configs = [[]];
-        let zcounts = [[]];
-        let hcounts = [[]];
-        let ids = [];
-        for (let [key, value] of border_knowns) {
-            zcounts[0].push(value.z);
-            hcounts[0].push(value.h);
-
-            ids.push(key);
-        }
-        let length = 0 ;
-
-        if (border.length != 0) {
-            while (length < border.length) {
-                let new_configs = [];
-                let new_z = [];
-                let new_h = [];
-                for (let i=0;i<configs.length;i++) {
-                    let c1 = [...configs[i], false];
-                    let c2 = [...configs[i], true];
-
-                    let z1 = [...zcounts[i]];
-                    let h1 = [...hcounts[i]];
-
-                    let z2 = [...zcounts[i]];
-                    let h2 = [...hcounts[i]];
-                    
-                    let oneGood = true;
-                    let twoGood = true;
-
-                    for (let j=0;j<border[length].a.length;j++) {
-                        let x = border[length].a[j].x;
-                        let y = border[length].a[j].y;
-
-
-                        let v = map_[y][x].value;
-
-
-                        z1[find(ids, y*size_x + x)] += 1;
-
-                        
-                       
-                        if (z1[find(ids, y*size_x + x)] > analysisMap_[y][x].na - v) {
-                            oneGood = false;
-                        }
-
-
-                        h2[find(ids, y*size_x + x)] += 1;
-                        
-                        if (h2[find(ids, y*size_x + x)] > v) {
-                            twoGood =  false;
-                        }
-                    }
-
-
-
-
-                    if (oneGood) {
-                        new_configs.push(c1);
-                        new_z.push(z1);
-                        new_h.push(h1);
-                    }
-                    if (twoGood) {
-                        new_configs.push(c2);
-                        new_z.push(z2);
-                        new_h.push(h2);
-                    }
-                }
-                configs = new_configs;
-                zcounts = new_z;
-                hcounts = new_h;
-                if (configs.length == 0) break;
-                length += 1;
-            }
-            
-            for (let i=0;i<configs.length;i++) {
-                for (let j=0;j<border.length;j++) {
-                    if (configs[i][j] == false) {
-                        border[j].one = false;
-                    } else {
-                        border[j].zero = false;
-                    }
-                }
-            }
-            let remove = [];
-            for (let i=0;i<border.length;i++) {
-                if (border[i].one == null) {
-                    analysisMap_[border[i].y][border[i].x].probability = 1;
-                    remove.push({x: border[i].x, y: border[i].y});
-                }
-                if (border[i].zero == null) {
-                    analysisMap_[border[i].y][border[i].x].probability = 0;
-                    remove.push({x: border[i].x, y: border[i].y});
-                }
-            }
-            for (let i=0;i<remove.length;i++) { // removes ones that are guaranteed to be mines or not mines
-                let n = findCoord(border, remove[i].x, remove[i].y);
-                border.splice(n, 1);
-                for (let j=0;j<configs.length;j++) {
-                    configs[j].splice(n, 1);
-                }
-            }
-            if (!simple) {
-                ALL_BORDERS.push(border);
-                ALL_CONFIGS.push(configs);
-            }
-        }
-        if (analysisDebugVerbose && analysisDebug) console.timeEnd(n)
+    // Squares that are safe or mines in every configuration of their region.
+    const certainP = P.slice();
+    for (const r of results) {
+        if (r.total == 0) continue; // contradictory region (hand-made map); leave it alone
+        r.cells.forEach((s, i) => {
+            if (r.cellTotal[i] == 0) certainP[s] = 0;
+            else if (r.cellTotal[i] == r.total) certainP[s] = 1;
+        });
     }
 
-    if (analysisMap_.flat().filter(s => s.probability == 1).length == numMines) {
-        for (let y=0;y<size_y;y++) {
-            for (let x=0;x<size_x;x++) {
-                if (analysisMap_[y][x].probability != 1) {
-                    analysisMap_[y][x].probability = 0;
-                }
-            }
+    const toGrid = (values) => {
+        const out = [];
+        for (let y = 0; y < H; y++) {
+            out[y] = [];
+            for (let x = 0; x < W; x++) out[y][x] = { probability: values[y * W + x] };
         }
-    }
-
-    if (analysisMap_.flat().filter(s => s.probability == 0).length == size_x * size_y - numMines) {
-        for (let y=0;y<size_y;y++) {
-            for (let x=0;x<size_x;x++) {
-                if (analysisMap_[y][x].probability != 0) {
-                    analysisMap_[y][x].probability = 1;
-                }
-            }
-        }
-    }
+        return out;
+    };
 
     if (simple) {
-        if (analysisDebug) console.timeEnd('analyze');
-        return analysisMap_;
+        // Global count: if every mine is found, everything else is safe, and
+        // if every safe square is found, everything else is a mine.
+        let mines = 0, safe = 0;
+        for (let i = 0; i < N; i++) {
+            if (certainP[i] === 1) mines++;
+            else if (certainP[i] === 0) safe++;
+        }
+        if (mines == numMines) {
+            for (let i = 0; i < N; i++) if (certainP[i] === null) certainP[i] = 0;
+        } else if (safe == N - numMines) {
+            for (let i = 0; i < N; i++) if (certainP[i] === null) certainP[i] = 1;
+        }
+        if (analysisDebug) console.timeEnd("analyze");
+        return toGrid(certainP);
     }
 
-    numMinesAccounted = analysisMap_.flat().filter(s => s.probability == 1).length;
-    numMinesNotAccounted = numMines - numMinesAccounted;
+    // 4. Weight by the total number of mines.
+    const outside = [];
+    for (let i = 0; i < N; i++) if (P[i] === null && !regionOf.has(i)) outside.push(i);
+    const U = outside.length;
+    const minesLeft = numMines - knownMines;
 
+    const live = results.filter((r) => r.total > 0);
+    const dists = live.map((r) => {
+        const scale = normalizeScale(r.count);
+        r.scaledCount = r.count.map((v) => v / scale);
+        r.scaledCellCount = r.cellCount.map((cc) => cc.map((v) => v / scale));
+        return r.scaledCount;
+    });
 
-    let ALL_BORDERS_COMBINED = ALL_BORDERS.flat();
+    // prefix[i] = convolution of regions before i, suffix[i] = regions from i on.
+    const prefix = [[1]];
+    for (let i = 0; i < dists.length; i++) prefix.push(convolve(prefix[i], dists[i]));
+    const suffix = new Array(dists.length + 1);
+    suffix[dists.length] = [1];
+    for (let i = dists.length - 1; i >= 0; i--) suffix[i] = convolve(dists[i], suffix[i + 1]);
+    const all = prefix[dists.length];
 
-    let calculationsDone = {};
-    let weights = [];
-    if (ALL_BORDERS.length != 0) {
-        if (analysisDebugVerbose && analysisDebug) {
-            console.time("calculation")
-            console.time("calculation1")
+    // Relative weight of t frontier mines, normalized so the largest is 1.
+    const logW = all.map((_, t) => logChoose(U, minesLeft - t));
+    const maxLog = Math.max(...logW);
+    const weight = logW.map((l) => (isFinite(l) ? Math.exp(l - maxLog) : 0));
+
+    let T = 0;
+    for (let t = 0; t < all.length; t++) T += all[t] * weight[t];
+
+    const result = certainP.slice();
+    const snap = (p) => (p < 1e-9 ? 0 : p > 1 - 1e-9 ? 1 : p);
+
+    if (!(T > 0) || !isFinite(T)) {
+        // The numbers and the mine count disagree (possible on hand-made maps).
+        // Fall back to each region on its own and spread the rest evenly.
+        let expectedFrontier = 0;
+        for (const r of live) {
+            r.cells.forEach((s, i) => {
+                const p = r.cellTotal[i] / r.total;
+                result[s] = snap(p);
+                expectedFrontier += p;
+            });
         }
-        let config_lengths = ALL_CONFIGS.map(config => config.length);
-        let current_index = new Array(ALL_CONFIGS.length).fill(0);
-        let total = config_lengths.reduce((acc, cur) => acc * cur, 1);
-        //console.debug(total);
-        for (let i=0;i<total;i++) {
-            current_index[0] += 1;
-
-            for (let j = 0; j < current_index.length; j++) {
-                if (current_index[j] >= config_lengths[j]) {
-                    current_index[j] = 0;
-                    if (j + 1 < current_index.length) {
-                        current_index[j + 1] += 1;
-                    }
-                } else {
-                    break;
+        const p = U > 0 ? Math.min(1, Math.max(0, (minesLeft - expectedFrontier) / U)) : 0;
+        for (const s of outside) result[s] = snap(p);
+    } else {
+        live.forEach((r, ri) => {
+            const others = convolve(prefix[ri], suffix[ri + 1]);
+            // regionWeight[k]: weight of this region holding k mines, summed over the others.
+            const regionWeight = new Array(r.scaledCount.length).fill(0);
+            for (let k = 0; k < regionWeight.length; k++) {
+                let s = 0;
+                for (let j = 0; j < others.length; j++) {
+                    if (k + j < weight.length) s += others[j] * weight[k + j];
                 }
+                regionWeight[k] = s;
             }
+            r.cells.forEach((s, i) => {
+                if (result[s] === 0 || result[s] === 1) return; // certain already
+                let num = 0;
+                const cc = r.scaledCellCount[i];
+                for (let k = 0; k < cc.length; k++) num += cc[k] * regionWeight[k];
+                result[s] = snap(num / T);
+            });
+        });
 
-            let c = current_index.flatMap((index, j) => ALL_CONFIGS[j][index]);
-
-            let m = count(c, true);
-
-            if (numMinesNotAccounted - m >= 0) {// if config uses too many mines
-
-                let left = numMinesNotAccounted - m;
-
-                if (!weights.includes(left)) {
-                    weights.push(left);
-                }
-                
-                if (calculationsDone[left] == null) {
-                    calculationsDone[left] = {n: 1, v: C(unknownSquares, left)};
-                } else {
-                    calculationsDone[left].n += 1;
-                }
-
-                for (let j=0;j<c.length;j++) {
-                    if (c[j]) {
-                        if (ALL_BORDERS_COMBINED[j] == null) {
-                            console.log(j, c, ALL_BORDERS_COMBINED);
-                        }
-                        if (ALL_BORDERS_COMBINED[j].w == null) {
-                            ALL_BORDERS_COMBINED[j].w = {}
-                        }
-                        if (ALL_BORDERS_COMBINED[j].w[left] == null) {
-                            ALL_BORDERS_COMBINED[j].w[left] = 0;
-                        }
-                        ALL_BORDERS_COMBINED[j].w[left] += 1;
-                    }
-                    
-                }
-            }
-        }
-
-        if (analysisDebugVerbose && analysisDebug) console.timeEnd("calculation1");
-
-
-
-
-        let t = 0;            
-        for (let w=0;w<weights.length;w++) {
-            t += calculationsDone[weights[w]].n * calculationsDone[weights[w]].v;
-        }
-
-        //console.log(t, calculationsDone, weights);
-
-        for (let i=0;i<ALL_BORDERS_COMBINED.length;i++) {
-            if (ALL_BORDERS_COMBINED[i].w != null) {
-                for (let w=0;w<weights.length;w++) {
-
-
-                    if (ALL_BORDERS_COMBINED[i].w[weights[w]] != null) {
-                        if (ALL_BORDERS_COMBINED[i].nw == null) { ALL_BORDERS_COMBINED[i].nw = 0; }
-                        ALL_BORDERS_COMBINED[i].nw += calculationsDone[weights[w]].v * ALL_BORDERS_COMBINED[i].w[weights[w]];
-                    }
-                }
-
-                analysisMap_[ALL_BORDERS_COMBINED[i].y][ALL_BORDERS_COMBINED[i].x].probability = ALL_BORDERS_COMBINED[i].nw/t;
-            } else {
-                analysisMap_[ALL_BORDERS_COMBINED[i].y][ALL_BORDERS_COMBINED[i].x].probability = 0;
-            }
-        }
-
-        if (analysisDebugVerbose && analysisDebug) console.timeEnd("calculation");
-    }
-    // Assign probabilities to unopened squares
-    let totalProbAssigned = 0;
-    let nonBorderUnopened = [];
-    for (let y = 0; y < size_y; y++) {
-        for (let x = 0; x < size_x; x++) {
-            if (analysisMap_[y][x].probability == null) {
-                nonBorderUnopened.push({ x, y });
-            } else {
-                totalProbAssigned += analysisMap_[y][x].probability;
-            }
-        }
-    }
-    let minesLeft = numMines - totalProbAssigned;
-    let unknownLeft = nonBorderUnopened.length;
-    let prob = unknownLeft > 0 ? minesLeft / unknownLeft : 0;
-    for (let i = 0; i < nonBorderUnopened.length; i++) {
-        let { x, y } = nonBorderUnopened[i];
-        analysisMap_[y][x].probability = Math.round(prob * 100000) / 100000;;
-    }
-
-    if (analysisDebug) console.timeEnd('analyze');
-    return analysisMap_;
-    //for (let i=0;i<border_squares.length;i++) {
-
-    //console.log(border_squares, knowns);
-}
-
-
-function solveFunction(m,d) {
-    if (analysisDebugVerbose && analysisDebug) console.time('solve');
-    let s = 1;
-
-    let mFreq = new Map();
-    let dFreq = new Map();
-
-    m.forEach(num => mFreq.set(num, (mFreq.get(num) ?? 0) + 1));
-    d.forEach(num => dFreq.set(num, (dFreq.get(num) ?? 0) + 1));
-
-    for (let [k, v] of dFreq) {
-        if (mFreq.has(k)) {
-            let cancelCount = Math.min(mFreq.get(k), v);
-            mFreq.set(k, mFreq.get(k) - cancelCount);
-            dFreq.set(k, v - cancelCount);
-            if (mFreq.get(k) === 0) mFreq.delete(k);
-            if (dFreq.get(k) === 0) dFreq.delete(k);
+        if (U > 0) {
+            let expectedOutside = 0;
+            for (let t = 0; t < all.length; t++) expectedOutside += all[t] * weight[t] * (minesLeft - t);
+            const p = snap(Math.min(1, Math.max(0, expectedOutside / T / U)));
+            for (const s of outside) result[s] = p;
         }
     }
 
-    for (let [k, v] of mFreq) {
-        s *= Math.pow(k, v);
+    // Any square still unset (no information at all) gets the plain average.
+    for (let i = 0; i < N; i++) {
+        if (result[i] === null) result[i] = U > 0 ? snap(Math.max(0, minesLeft) / U) : 0;
     }
 
-    for (let [k, v] of dFreq) {
-        s /= Math.pow(k, v);
-    }
-    if (analysisDebugVerbose && analysisDebug) console.timeEnd('solve')
-    return s;
-}
-
-function C(n, k) {
-    if (analysisDebugVerbose && analysisDebug) console.time('C')
-
-    let multiply = [];
-    let division = [];
-
-    for (let i=1;i<=n;i++) {
-        multiply.push(i);
-    }
-    for (let i=1;i<=k;i++) {
-        division.push(i);
-    }
-    for (let i=1;i<=n-k;i++) {
-        division.push(i);
-    }
-    //console.log(n,"C",k,"=",multiply,"/",division);
-    if (analysisDebugVerbose && analysisDebug) console.timeEnd('C')
-    return solveFunction(multiply, division);
-}
-
-function regions(map_) {
-    if (analysisDebugVerbose && analysisDebug) console.time('regions')
-    let m = [];
-    for (let i = 0; i < size_y; i++) {
-        m[i] = [];
-        for (let j = 0; j < size_x; j++) {
-            m[i][j] = {done: false}
-        }
-    }
-    let r = [];
-    for (let x=0;x<size_x;x++) {
-        for (let y=0;y<size_y;y++) {
-            if (analysisMap_[y][x].border && analysisMap_[y][x].probability != 0 && analysisMap_[y][x].probability != 1 && !m[y][x].done) {
-                let f = flood(map_,m,x,y);
-                if (f.length > 0) r.push(f);
-            }
-        }
-    }
-    if (analysisDebugVerbose && analysisDebug) console.timeEnd('regions')
-    return r;
-}
-
-
-function flood(map_,m,x,y) { // same as _exposeTile but different rules
-    let n = [y*size_x + x];
-    let done = [y*size_x + x];
-    let squares = [];
-    while (true) {
-        let n_ = [];
-        for (let a=0;a<n.length;a++) {
-            m[idToTile(n[a]).y][idToTile(n[a]).x].done = true;
-            if (analysisMap_[idToTile(n[a]).y][idToTile(n[a]).x].border && analysisMap_[idToTile(n[a]).y][idToTile(n[a]).x].probability != 0 && analysisMap_[idToTile(n[a]).y][idToTile(n[a]).x].probability != 1) {
-                squares.push({x: idToTile(n[a]).x, y: idToTile(n[a]).y});
-
-                for (let i=-1;i<=1;i++) {
-                    for (let j=-1;j<=1;j++) {
-                        if (idToTile(n[a]).x+i>=0 && idToTile(n[a]).x+i<size_x && idToTile(n[a]).y+j>=0 && idToTile(n[a]).y+j<size_y && !done.includes((idToTile(n[a]).y+j)*size_x + idToTile(n[a]).x+i) && map_[idToTile(n[a]).y+j][idToTile(n[a]).x+i].opened && map_[idToTile(n[a]).y+j][idToTile(n[a]).x+i].value > 0) {
-                            n_.push((idToTile(n[a]).y+j)*size_x + idToTile(n[a]).x+i);
-                            done.push((idToTile(n[a]).y+j)*size_x + idToTile(n[a]).x+i);
-                        }
-                    }
-                }
-            } else if (map_[idToTile(n[a]).y][idToTile(n[a]).x].opened && map_[idToTile(n[a]).y][idToTile(n[a]).x].value > 0) {
-                for (let i=-1;i<=1;i++) {
-                    for (let j=-1;j<=1;j++) {
-                        if (idToTile(n[a]).x+i>=0 && idToTile(n[a]).x+i<size_x && idToTile(n[a]).y+j>=0 && idToTile(n[a]).y+j<size_y && !done.includes((idToTile(n[a]).y+j)*size_x + idToTile(n[a]).x+i) && 
-                        analysisMap_[idToTile(n[a]).y+j][idToTile(n[a]).x+i].border && 
-                        analysisMap_[idToTile(n[a]).y+j][idToTile(n[a]).x+i].probability != 0 &&
-                        analysisMap_[idToTile(n[a]).y+j][idToTile(n[a]).x+i].probability != 1) {
-                            n_.push((idToTile(n[a]).y+j)*size_x + idToTile(n[a]).x+i);
-                            done.push((idToTile(n[a]).y+j)*size_x + idToTile(n[a]).x+i);
-                        }
-                    }
-                }
-            }
-        }
-        if (n_.length == 0) {
-            break
-        }
-
-        n = n_;
-    }
-
-    return squares;
-}
-
-
-function count(a, b) {
-    let t = 0;
-    for (let i=0;i<a.length;i++) {
-        if (a[i] == b) {
-            t += 1;
-        }
-    }
-    return t;
-}
-
-function find(a,b) {
-    for (let i=0;i<a.length;i++) {
-        if (a[i] == b) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-function findCoord(a, x, y) {
-    for (let i=0;i<a.length;i++) {
-        if (a[i].x == x && a[i].y == y) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-
-function numAdjacent(x,y) {
-    let t = 0;
-    for (let i=-1;i<=1;i++) {
-        for (let j=-1;j<=1;j++) {
-            if (i != 0 || j != 0) {
-                if (x+i >= 0 && x+i < size_x && y+j >= 0 && y+j < size_y) {
-                    t += 1;
-                }
-            }
-        }
-    }
-
-    return t;
-}
-
-function adjacent0(x,y) {
-    let t = 0;
-    for (let i=-1;i<=1;i++) {
-        for (let j=-1;j<=1;j++) {
-            if (i != 0 || j != 0) {
-                if (x+i >= 0 && x+i < size_x && y+j >= 0 && y+j < size_y) {
-                    if (analysisMap_[y+j][x+i].probability == 0) {
-                        t += 1;
-                    }
-                }
-            }
-        }
-    }
-
-    return t;
-}
-
-function adjacent100(x,y) {
-    let t = 0;
-    for (let i=-1;i<=1;i++) {
-        for (let j=-1;j<=1;j++) {
-            if (i != 0 || j != 0) {
-                if (x+i >= 0 && x+i < size_x && y+j >= 0 && y+j < size_y) {
-                    if (analysisMap_[y+j][x+i].probability == 1) {
-                        t += 1;
-                    }
-                }
-            }
-        }
-    }
-
-    return t;
+    if (analysisDebug) console.timeEnd("analyze");
+    return toGrid(result);
 }
